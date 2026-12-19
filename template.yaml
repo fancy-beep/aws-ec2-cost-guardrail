@@ -1,0 +1,114 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: EC2 cost guardrail - stops tagged non-production instances on Friday evening and starts them on Monday morning.
+
+Parameters:
+  DryRun:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: When "true" the function only logs what it would do. Set to "false" to really stop and start instances.
+
+Resources:
+  GuardrailLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ec2-cost-guardrail
+      RetentionInDays: 14
+
+  GuardrailFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: GuardrailEc2Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListInstances
+                Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: "*"
+              - Sid: StartStopOnlyTaggedInstances
+                Effect: Allow
+                Action:
+                  - ec2:StartInstances
+                  - ec2:StopInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:*:*:instance/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/Schedule: office-hours
+
+  GuardrailFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ec2-cost-guardrail
+      Runtime: python3.14
+      Handler: src.handler.lambda_handler
+      Role: !GetAtt GuardrailFunctionRole.Arn
+      Code: build/
+      Timeout: 60
+      MemorySize: 128
+      Environment:
+        Variables:
+          DRY_RUN: !Ref DryRun
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeGuardrailFunction
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt GuardrailFunction.Arn
+
+  StopSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: ec2-guardrail-stop-friday-evening
+      Description: Stop tagged instances on Friday at 19:00 Nairobi time
+      ScheduleExpression: cron(0 19 ? * FRI *)
+      ScheduleExpressionTimezone: Africa/Nairobi
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt GuardrailFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"action": "stop"}'
+
+  StartSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: ec2-guardrail-start-monday-morning
+      Description: Start tagged instances on Monday at 07:00 Nairobi time
+      ScheduleExpression: cron(0 7 ? * MON *)
+      ScheduleExpressionTimezone: Africa/Nairobi
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt GuardrailFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"action": "start"}'
+
+Outputs:
+  FunctionName:
+    Value: !Ref GuardrailFunction
+  FunctionArn:
+    Value: !GetAtt GuardrailFunction.Arn

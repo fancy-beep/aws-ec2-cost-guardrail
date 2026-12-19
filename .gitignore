@@ -226,3 +226,8 @@ __marimo__/
 *.env
 *.pem
 .aws/
+
+# Build output
+build/
+packaged.yaml
+out.json
